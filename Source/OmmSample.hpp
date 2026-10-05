@@ -1,6 +1,10 @@
 // © 2022 NVIDIA Corporation
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <future>
 #include <map>
+#include <mutex>
 #include <set>
 #include "VisibilityMasks/OmmHelper.h"
 
@@ -703,8 +707,10 @@ private: // OMM:
     struct OmmNriContext;
     void InitAlphaTestedGeometry();
 
+    void FinishOmmGeometryUpdate();
+    void StartOmmGeometryUpdate(uint64_t fenceValue);
     void RebuildOmmGeometry();
-    void RebuildOmmGeometryAsync(uint32_t const* frameId);
+    void RebuildOmmGeometryAsync(uint64_t fenceValue);
     void OmmGeometryUpdate(OmmNriContext& context, bool doBatching);
 
     void FillOmmBakerInputs();
@@ -734,7 +740,7 @@ private: // OMM:
     void ReleaseMaskedGeometry();
     void ReleaseBakingResources();
 
-    void AppendOmmImguiSettings();
+    void AppendOmmImguiSettings(uint32_t frameIndex);
 
 private:
     struct OmmNriContext {
@@ -778,10 +784,14 @@ private:
 
     std::map<uint64_t, OmmBlas> m_InstanceMaskToMaskedBlasData;
     std::vector<OmmBlas> m_MaskedBlasses;
+    std::mutex m_OmmGeometryMutex;
+    std::future<void> m_OmmUpdateTask;
+    std::atomic<bool> m_OmmShuttingDown = false;
     ommhelper::OmmBakeDesc m_OmmBakeDesc = {};
+    ommhelper::OmmBakeDesc m_OmmPendingBakeDesc = {};
     std::string m_SceneName = "Scene";
     std::string m_OmmCacheFolderName = "_OmmCache";
-    uint32_t m_OmmUpdateProgress = 0;
+    std::atomic<uint32_t> m_OmmUpdateProgress = 0;
     bool m_EnableOmm = true;
     bool m_ShowFullSettings = false;
     bool m_IsOmmBakingActive = false;
@@ -798,14 +808,18 @@ private:
 Sample::~Sample() {
 
 #pragma region[ OmmSample specific ]
+    // Stop the baker before releasing resources it can access.
+    m_OmmShuttingDown.store(true);
+    FinishOmmGeometryUpdate();
+    if (NRI.HasCore())
+        NRI.DeviceWaitIdle(m_Device);
+
     m_Scene.UnloadTextureData();
     ReleaseMaskedGeometry();
     ReleaseBakingResources();
 #pragma endregion
 
     if (NRI.HasCore()) {
-
-        NRI.DeviceWaitIdle(m_Device);
 
 #pragma region[ OmmSample specific ]
         m_OmmHelper.Destroy();
@@ -929,7 +943,9 @@ bool Sample::Initialize(nri::GraphicsAPI graphicsAPI, bool) {
     #endif
 #pragma endregion
 
-    NRI_ABORT_ON_FAILURE(NRI.GetQueue(*m_Device, nri::QueueType::GRAPHICS, 0, m_GraphicsQueue));
+    m_OmmGraphicsContext.Init(NRI, m_Device, nri::QueueType::GRAPHICS);
+    m_OmmComputeContext.Init(NRI, m_Device, nri::QueueType::COMPUTE);
+    m_GraphicsQueue = m_OmmGraphicsContext.commandQueue;
     NRI_ABORT_ON_FAILURE(NRI.CreateFence(*m_Device, {}, m_FrameFence));
 
     { // Create streamer
@@ -1108,11 +1124,10 @@ bool Sample::Initialize(nri::GraphicsAPI graphicsAPI, bool) {
 
 #pragma region[ OmmSample specific ]
     {
+        m_OmmPendingBakeDesc = m_OmmBakeDesc;
         InitAlphaTestedGeometry();
         m_OmmHelper.Initialize(m_Device, m_DisableOmmBlasBuild);
         m_Profiler.Init(m_Device);
-        m_OmmGraphicsContext.Init(NRI, m_Device, nri::QueueType::GRAPHICS);
-        m_OmmComputeContext.Init(NRI, m_Device, nri::QueueType::COMPUTE);
 
         size_t sceneBeginNameOffset = m_SceneFile.find_last_of("/");
         sceneBeginNameOffset = sceneBeginNameOffset == std::string::npos ? 0 : ++sceneBeginNameOffset;
@@ -1177,6 +1192,7 @@ void BindBuffersToMemory(NRIInterface& nri, nri::Device* device, nri::Buffer** b
 }
 
 nri::AccelerationStructure* Sample::GetMaskedBlas(uint64_t insatanceMask) {
+    std::lock_guard<std::mutex> lock(m_OmmGeometryMutex);
     const auto& it = m_InstanceMaskToMaskedBlasData.find(insatanceMask);
     if (it != m_InstanceMaskToMaskedBlasData.end())
         return it->second.blas;
@@ -2047,6 +2063,7 @@ void Sample::OmmGeometryUpdate(OmmNriContext& context, bool doBatching) {
 
                 uint64_t mask = GetInstanceHash(m_OmmAlphaGeometry[id].meshIndex, m_OmmAlphaGeometry[id].materialIndex);
                 OmmBlas ommBlas = {buildDesc.outputs.blas, buildDesc.outputs.ommArray};
+                std::lock_guard<std::mutex> lock(m_OmmGeometryMutex);
                 m_InstanceMaskToMaskedBlasData.insert(std::make_pair(mask, ommBlas));
                 m_MaskedBlasses.push_back({buildDesc.outputs.blas, buildDesc.outputs.ommArray});
             }
@@ -2071,13 +2088,34 @@ void Sample::OmmGeometryUpdate(OmmNriContext& context, bool doBatching) {
     m_OmmUpdateProgress = 0;
 }
 
-void Sample::RebuildOmmGeometryAsync(uint32_t const* frameId) {
-    uint32_t fistFrame = *frameId;
-    uint32_t endFrame = fistFrame + GetOptimalSwapChainTextureNum();
-    m_InstanceMaskToMaskedBlasData.clear(); // stop using masked geometry here
+void Sample::FinishOmmGeometryUpdate() {
+    if (m_OmmUpdateTask.valid())
+        m_OmmUpdateTask.get();
+}
 
-    while (*frameId < endFrame)
+void Sample::StartOmmGeometryUpdate(uint64_t fenceValue) {
+    if (m_OmmUpdateTask.valid())
+        return;
+
+    m_OmmBakeDesc = m_OmmPendingBakeDesc;
+    bool isCpuBaker = m_OmmBakeDesc.type == ommhelper::OmmBakerType::CPU;
+    if (m_EnableAsync || isCpuBaker) {
+        m_InstanceMaskToMaskedBlasData.clear();
+        m_OmmUpdateTask = std::async(std::launch::async, &Sample::RebuildOmmGeometryAsync, this, fenceValue);
+    } else
+        RebuildOmmGeometry();
+}
+
+void Sample::RebuildOmmGeometryAsync(uint64_t fenceValue) {
+    // The lookup was cleared before gathering this frame's instances. Retire prior GPU work.
+    while (NRI.GetFenceValue(*m_FrameFence) < fenceValue) {
+        if (m_OmmShuttingDown.load())
+            return;
         Sleep(1);
+    }
+
+    if (m_OmmShuttingDown.load())
+        return;
 
     OmmGeometryUpdate(m_OmmComputeContext, false);
 }
@@ -2088,11 +2126,15 @@ void Sample::RebuildOmmGeometry() {
 }
 
 void Sample::ReleaseMaskedGeometry() {
-    for (auto& resource : m_MaskedBlasses)
+    std::vector<OmmBlas> maskedBlasses;
+    {
+        std::lock_guard<std::mutex> lock(m_OmmGeometryMutex);
+        m_InstanceMaskToMaskedBlasData.clear();
+        maskedBlasses.swap(m_MaskedBlasses);
+    }
+    for (auto& resource : maskedBlasses)
         m_OmmHelper.DestroyMaskedGeometry(resource.blas, resource.ommArray);
 
-    m_InstanceMaskToMaskedBlasData.clear();
-    m_MaskedBlasses.clear();
     m_OmmHelper.ReleaseGeometryMemory();
 }
 
@@ -2178,8 +2220,8 @@ bool IsRebuildAvailable(ommhelper::OmmBakeDesc& updated, ommhelper::OmmBakeDesc&
     return result;
 }
 
-void Sample::AppendOmmImguiSettings() {
-    static ommhelper::OmmBakeDesc bakeDesc = m_OmmBakeDesc;
+void Sample::AppendOmmImguiSettings(uint32_t frameIndex) {
+    ommhelper::OmmBakeDesc& bakeDesc = m_OmmPendingBakeDesc;
 
     ImGui::PushStyleColor(ImGuiCol_Text, UI_HEADER);
     ImGui::PushStyleColor(ImGuiCol_Header, UI_HEADER_BACKGROUND);
@@ -2191,7 +2233,10 @@ void Sample::AppendOmmImguiSettings() {
         if (isUnfolded) {
             ImGui::Checkbox("Enable OMMs", &m_EnableOmm);
             ImGui::SameLine();
-            ImGui::Text("[Masked Geometry Num: %llu]", m_MaskedBlasses.size());
+            {
+                std::lock_guard<std::mutex> lock(m_OmmGeometryMutex);
+                ImGui::Text("[Masked Geometry Num: %llu]", m_MaskedBlasses.size());
+            }
             ImVec4 color = m_Settings.highLightAhs ? ImVec4(1.0f, 0.0f, 1.0f, 1.0f) : ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
             ImGui::PushStyleColor(ImGuiCol_Text, color);
             ImGui::Checkbox("Highlight AHS", &m_Settings.highLightAhs);
@@ -2308,40 +2353,27 @@ void Sample::AppendOmmImguiSettings() {
 
             bool isRebuildAvailable = IsRebuildAvailable(bakeDesc, m_OmmBakeDesc);
 
-            static std::future<void> asyncUpdateTask = {};
-            bool isAsyncActive = false;
-            if (asyncUpdateTask.valid())
-                isAsyncActive = asyncUpdateTask.wait_for(std::chrono::microseconds(0)) != std::future_status::ready && asyncUpdateTask.valid();
+            const bool isAsyncActive = m_OmmUpdateTask.valid();
 
             const static ImU32 greyColor = ImGui::GetColorU32(ImVec4(0.3f, 0.3f, 0.3f, 1.0f));
             const static ImU32 greenColor = ImGui::GetColorU32(ImVec4(0.0f, 0.6f, 0.0f, 1.0f));
             const static ImU32 redColor = ImGui::GetColorU32(ImVec4(0.6f, 0.0f, 0.0f, 1.0f));
 
-            static uint32_t frameId = 0;
-            bool forceRebuild = frameId == m_OmmBakeDesc.buildFrameId;
             {
                 ImU32 buttonColor = isRebuildAvailable ? greenColor : greyColor;
                 buttonColor = isAsyncActive ? redColor : buttonColor;
 
                 ImGui::PushStyleColor(ImGuiCol_::ImGuiCol_Button, buttonColor);
-                if ((ImGui::Button("Bake OMMs") || forceRebuild) && !isAsyncActive) {
-                    m_OmmBakeDesc = bakeDesc;
-
-                    bool launchAsyncTask = (m_EnableAsync && !isCpuBaker) || isCpuBaker;
-                    if (launchAsyncTask)
-                        asyncUpdateTask = std::async(std::launch::async, &Sample::RebuildOmmGeometryAsync, this, &frameId);
-                    else
-                        RebuildOmmGeometry();
-                }
+                if (ImGui::Button("Bake OMMs"))
+                    StartOmmGeometryUpdate(frameIndex);
                 ImGui::PopStyleColor();
 
                 ImGui::SameLine();
                 ImGui::Checkbox("Use OMM Cache", &enableCaching);
 
                 if (isAsyncActive)
-                    ImGui::ProgressBar(float(m_OmmUpdateProgress) / float(m_OmmAlphaGeometry.size()));
+                    ImGui::ProgressBar(float(m_OmmUpdateProgress.load()) / float(m_OmmAlphaGeometry.size()));
             }
-            ++frameId;
         }
     }
     ImGui::PopID();
