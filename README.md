@@ -20,7 +20,7 @@
 
 ### CMake options
 
-- `USE_MINIMAL_DATA=ON` - download minimal resource package (90MB) - set ShaderBalls.obj scene via cmdargs
+- `USE_MINIMAL_DATA=ON` - download minimal resource package (90MB); run with `--scene=ShaderBalls/ShaderBalls.gltf`
 - `RTXCR_INTEGRATION=OFF` - disable the optional hair and skin rendering integration and Claire assets
 - `SHADERMAKE_FIND_DXC=OFF` with `SHADERMAKE_DXC_PATH=C:/path/to/dxc.exe` - use a custom DXIL compiler
 - `SHADERMAKE_FIND_DXC_VK=OFF` with `SHADERMAKE_DXC_VK_PATH=C:/path/to/dxc.exe` - use a custom SPIR-V compiler
