@@ -1223,14 +1223,15 @@ void Sample::InitAlphaTestedGeometry() {
     size_t positionBufferSize = 0;
     size_t indexBufferSize = 0;
     size_t uvBufferSize = 0;
+    uint32_t bufferAlignment = NRI.GetDeviceDesc(*m_Device).memoryAlignment.bufferShaderResourceOffset;
 
     for (size_t i = 0; i < alphaInstances.size(); ++i) { // Calculate buffer sizes
         const utils::Instance& instance = m_Scene.instances[alphaInstances[i]];
         const utils::Mesh& mesh = m_Scene.meshes[instance.meshInstanceIndex];
 
-        positionBufferSize += helper::Align(mesh.vertexNum * sizeof(float3), 256);
-        indexBufferSize += helper::Align(mesh.indexNum * sizeof(utils::Index), 256);
-        uvBufferSize += helper::Align(mesh.vertexNum * sizeof(float2), 256);
+        positionBufferSize += helper::Align(mesh.vertexNum * sizeof(float3), bufferAlignment);
+        indexBufferSize += helper::Align(mesh.indexNum * sizeof(utils::Index), bufferAlignment);
+        uvBufferSize += helper::Align(mesh.vertexNum * sizeof(float2), bufferAlignment);
     }
 
     m_OmmAlphaGeometryBuffers.reserve(3);
@@ -1258,9 +1259,6 @@ void Sample::InitAlphaTestedGeometry() {
     std::vector<uint8_t> positions;
     std::vector<uint8_t> uvs;
     std::vector<uint8_t> indices;
-
-    uint32_t storageAlignment = NRI.GetDeviceDesc(*m_Device).memoryAlignment.bufferShaderResourceOffset;
-    uint32_t bufferAlignment = storageAlignment;
 
     nri::Texture** materialTextures = m_Textures.data() + (size_t)Texture::BaseReadOnlyTexture;
     for (size_t i = 0; i < alphaInstances.size(); ++i) {
@@ -1310,7 +1308,7 @@ void Sample::InitAlphaTestedGeometry() {
         geometry.uvs = uvBuffer;
         geometry.uvOffset = uvs.size();
         geometry.uvBufferSize = uvBufferSize;
-        uvs.resize(geometry.uvOffset + helper::Align(uvDataSize, storageAlignment));
+        uvs.resize(geometry.uvOffset + helper::Align(uvDataSize, bufferAlignment));
         memcpy(uvs.data() + geometry.uvOffset, geometry.uvData.data(), uvDataSize);
     }
 
@@ -1496,20 +1494,21 @@ void PrepareOmmUsageCountsBuffers(ommhelper::OpacityMicroMapsHelper& ommHelper, 
     }
 }
 
-void PrepareCpuBuilderInputs(NRIInterface& NRI, const OmmBatch& batch, std::vector<AlphaTestedGeometry>& geometries) { // Copy raw mask data to the upload heaps to use during micromap and blas build
+void PrepareCpuBuilderInputs(NRIInterface& NRI, const OmmBatch& batch, std::vector<AlphaTestedGeometry>& geometries, uint32_t alignment) { // Copy raw mask data to the upload heaps to use during micromap and blas build
     for (size_t i = batch.offset; i < batch.offset + batch.count; ++i) {
         AlphaTestedGeometry& geometry = geometries[i];
         const ommhelper::OmmBakeGeometryDesc& bakeResult = geometry.bakeDesc;
-        if (bakeResult.outData[(uint32_t)ommhelper::OmmDataLayout::DescArrayHistogram].empty())
+        if (bakeResult.outData[(uint32_t)ommhelper::OmmDataLayout::DescArrayHistogram].empty() || AreBakerOutputsOnGPU(bakeResult))
             continue;
 
         ommhelper::MaskedGeometryBuildDesc& buildDesc = geometry.buildDesc;
         for (uint32_t y = 0; y < (uint32_t)ommhelper::OmmDataLayout::BlasBuildGpuBuffersNum; ++y) {
-            nri::Buffer* buffer = buildDesc.inputs.buffers[y].buffer;
-            uint64_t mapSize = (uint64_t)bakeResult.outData[y].size();
-            void* map = NRI.MapBuffer(*buffer, 0, mapSize);
-            memcpy(map, bakeResult.outData[y].data(), bakeResult.outData[y].size());
-            NRI.UnmapBuffer(*buildDesc.inputs.buffers[y].buffer);
+            ommhelper::GpuBakerBuffer& input = buildDesc.inputs.buffers[y];
+            const uint64_t address = NRI.GetBufferDeviceAddress(*input.buffer);
+            input.offset = helper::Align(address, alignment) - address;
+            void* map = NRI.MapBuffer(*input.buffer, input.offset, input.dataSize);
+            memcpy(map, bakeResult.outData[y].data(), input.dataSize);
+            NRI.UnmapBuffer(*input.buffer);
         }
     }
 }
@@ -1519,6 +1518,7 @@ void Sample::FillOmmBlasBuildQueue(const OmmBatch& batch, std::vector<ommhelper:
     outBuildQueue.reserve(batch.count);
 
     size_t uploadBufferOffset = m_OmmCpuUploadBuffers.size();
+    const uint32_t inputAlignment = NRI.GetDeviceDesc(*m_Device).memoryAlignment.micromapOffset;
     for (size_t id = batch.offset; id < batch.offset + batch.count; ++id) {
         AlphaTestedGeometry& geometry = m_OmmAlphaGeometry[id];
         ommhelper::OmmBakeGeometryDesc& bakeResult = geometry.bakeDesc;
@@ -1554,10 +1554,11 @@ void Sample::FillOmmBlasBuildQueue(const OmmBatch& batch, std::vector<ommhelper:
             bufferDesc.usage = nri::BufferUsageBits::SHADER_RESOURCE;
 
             for (uint32_t j = 0; j < (uint32_t)ommhelper::OmmDataLayout::BlasBuildGpuBuffersNum; ++j) {
-                bufferDesc.size = bakeResult.outData[j].size();
-                buildDesc.inputs.buffers[j].dataSize = bufferDesc.size;
+                const size_t dataSize = bakeResult.outData[j].size();
+                bufferDesc.size = dataSize + inputAlignment - 1;
+                buildDesc.inputs.buffers[j].dataSize = dataSize;
                 buildDesc.inputs.buffers[j].bufferSize = bufferDesc.size;
-                NRI.CreateBuffer(*m_Device, bufferDesc, buildDesc.inputs.buffers[j].buffer);
+                NRI_ABORT_ON_FAILURE(NRI.CreateBuffer(*m_Device, bufferDesc, buildDesc.inputs.buffers[j].buffer));
                 m_OmmCpuUploadBuffers.push_back(buildDesc.inputs.buffers[j].buffer);
             }
         }
@@ -1573,7 +1574,7 @@ void Sample::FillOmmBlasBuildQueue(const OmmBatch& batch, std::vector<ommhelper:
     if (m_OmmCpuUploadBuffers.empty() == false) { // Bind cpu baker output memories
         size_t uploadBufferCount = m_OmmCpuUploadBuffers.size() - uploadBufferOffset;
         BindBuffersToMemory(NRI, m_Device, m_OmmCpuUploadBuffers.data() + uploadBufferOffset, uploadBufferCount, m_OmmTmpAllocations, nri::MemoryLocation::HOST_UPLOAD);
-        PrepareCpuBuilderInputs(NRI, batch, m_OmmAlphaGeometry);
+        PrepareCpuBuilderInputs(NRI, batch, m_OmmAlphaGeometry, inputAlignment);
     }
 
     for (size_t id = batch.offset; id < batch.offset + batch.count; ++id) { // Release raw cpu side data. In case of cpu baker it's in the upload heaps, in case of gpu it's already saved as cache
